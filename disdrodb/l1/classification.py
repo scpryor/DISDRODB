@@ -1,4 +1,19 @@
 # -----------------------------------------------------------------------------.
+# Copyright (c) 2021-2026 DISDRODB developers
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+# -----------------------------------------------------------------------------.
 """DISDRODB hydrometeor classification and QC module."""
 
 import numpy as np
@@ -301,6 +316,29 @@ def define_graupel_mask(
     )
     mask = np.logical_and(mask_diameter, mask_velocity)
     return mask
+
+
+def define_precipitation_type_from_hydrometeor_type(hydrometeor_type):
+    """Define precipitation_type from hydrometeor_type."""
+    precipitation_type = xr.ones_like(hydrometeor_type["time"], dtype=float) * -2
+    precipitation_type = xr.where(hydrometeor_type.isin([0]), -1, precipitation_type)
+    precipitation_type = xr.where(
+        hydrometeor_type.isin([1, 2, 3, 9]),
+        0,
+        precipitation_type,
+    )  # 9 hail in rainfall class currently
+    precipitation_type = xr.where(hydrometeor_type.isin([5, 6, 7, 8]), 1, precipitation_type)
+    precipitation_type = xr.where(hydrometeor_type.isin([4]), 2, precipitation_type)
+    precipitation_type.attrs.update(
+        {
+            "long_name": "precipitation phase classification",
+            "standard_name": "precipitation_phase",
+            "units": "1",
+            "flag_values": [-2, -1, 0, 1, 2],
+            "flag_meanings": "undefined no_precipitation rainfall snowfall mixed_phase",
+        },
+    )
+    return precipitation_type
 
 
 def classify_raw_spectrum(
@@ -615,7 +653,7 @@ def classify_raw_spectrum(
     # (cond & (label == -1)).sum()
 
     # ---------------------------------
-    # Mixed
+    # Mixed (when R > 1 mm/hr)
     # --> FUTURE: Better clarified the meaning
     # --> FUTURE: R computed with particles only above 3 m/s would help disentagle snow from mixed !
     # --> When R > 1 mm/hr and no splash - solid_liquid_ratio > XXX
@@ -673,12 +711,13 @@ def classify_raw_spectrum(
 
     # ------------------------------------------------------------------------.
     # Improve classification using temperature information if available
+    # - Currently problematic for PARSIVEL when using sensor_temperature when actually snowing
     if temperature is not None:
         temperature = temperature.compute()
         qc_temperature = define_qc_temperature(temperature, sample_interval=sample_interval, threshold_minutes=1440)
 
-        is_surely_rain = (temperature >= snow_temperature_upper_limit) & (qc_temperature == 0)
-        is_surely_snow = (temperature <= rain_temperature_lower_limit) & (qc_temperature == 0)
+        is_surely_rain_given_temperature = (temperature >= snow_temperature_upper_limit) & (qc_temperature == 0)
+        is_surely_snow_given_temperature = (temperature <= rain_temperature_lower_limit) & (qc_temperature == 0)
         is_mixed = label.isin([4, 41])
         is_snow = label.isin([5, 51])
         is_drizzle = label.isin([1])
@@ -689,27 +728,27 @@ def classify_raw_spectrum(
         # Improve mixed classification (4, 41)
         # - If T > snow_temperature_upper_limit --> rain
         # - If T < -5 rain_temperature_lower_limit --> snow
-        label = xr.where(is_surely_rain & is_mixed, 24, label)
-        label = xr.where(is_surely_snow & is_mixed, 52, label)
+        label = xr.where(is_surely_rain_given_temperature & is_mixed, 24, label)
+        label = xr.where(is_surely_snow_given_temperature & is_mixed, 52, label)
+
+        # Improve drizzle classification
+        label = xr.where(is_surely_snow_given_temperature & is_drizzle, 61, label)
 
         # Improve snow classification
         # - If T > snow_temperature_upper_limit --> No hydrometeors
-        label = xr.where(is_surely_rain & is_snow, -21, label)
-
-        # Improve drizzle classification
-        label = xr.where(is_surely_snow & is_drizzle, 61, label)
+        label = xr.where(is_surely_rain_given_temperature & is_snow, -21, label)
 
         # Improve snow grains classification
         # --> If T > snow_temperature_upper_limit --> No hydrometeors
-        label = xr.where(is_surely_rain & is_snow_grain, -21, label)
+        label = xr.where(is_surely_rain_given_temperature & is_snow_grain, -21, label)
 
         # Improve rain classification
         # If T < rain_temperature_lower_limit --> No hydrometeors
-        label = xr.where(is_surely_snow & is_rain, -21, label)
+        label = xr.where(is_surely_snow_given_temperature & is_rain, -21, label)
 
         # Improve graupel classification
         # If T < rain_temperature_lower_limit --> Ice pellets / Sleets
-        label = xr.where(is_surely_snow & is_graupel, 7, label)
+        label = xr.where(is_surely_snow_given_temperature & is_graupel, 7, label)
 
     # ------------------------------------------------------------------------.
     # Define hydrometeor_typevariable
@@ -762,24 +801,7 @@ def classify_raw_spectrum(
 
     # ------------------------------------------------------------------------.
     #### Define precipitation type variable
-    precipitation_type = xr.ones_like(ds["time"], dtype=float) * -2
-    precipitation_type = xr.where(hydrometeor_type.isin([0]), -1, precipitation_type)
-    precipitation_type = xr.where(
-        hydrometeor_type.isin([1, 2, 3, 9]),
-        0,
-        precipitation_type,
-    )  # 9 hail in rainfall class currently
-    precipitation_type = xr.where(hydrometeor_type.isin([5, 6, 7, 8]), 1, precipitation_type)
-    precipitation_type = xr.where(hydrometeor_type.isin([4]), 2, precipitation_type)
-    precipitation_type.attrs.update(
-        {
-            "long_name": "precipitation phase classification",
-            "standard_name": "precipitation_phase",
-            "units": "1",
-            "flag_values": [-2, -1, 0, 1, 2],
-            "flag_meanings": "undefined no_precipitation rainfall snowfall mixed_phase",
-        },
-    )
+    precipitation_type = define_precipitation_type_from_hydrometeor_type(hydrometeor_type)
 
     # ------------------------------------------------------------------------.
     #### Define flag graupel
@@ -846,18 +868,24 @@ def classify_raw_spectrum(
 
     flag_splashing = xr.where((precipitation_type == 0) & (fraction_splash >= 0.1), 1, 0)
     flag_wind_artefacts = xr.where((precipitation_type == 0) & (n_wind_artefacts >= 1), 1, 0)
+
     flag_noise = xr.where((hydrometeor_type == -2), 1, 0)
     flag_spikes = qc_spikes_isolated_precip(hydrometeor_type, sample_interval=sample_interval)
 
     # ------------------------------------------------------------------------.
     #### Define n_particles_<hydro_class>
-    n_graupel_ld_final = xr.where(flag_graupel == 1, n_graupel_ld, 0)
-    n_graupel_hd_final = xr.where(flag_graupel == 2, n_graupel_hd, 0)
+    n_graupel_ld_final = xr.where(flag_graupel > 0, n_graupel_ld, 0)
+    n_graupel_hd_final = xr.where(flag_graupel > 0, n_graupel_hd, 0)
 
-    n_small_hail_final = xr.where(flag_hail == 1, n_small_hail, 0)
-    n_large_hail_final = xr.where(flag_hail == 2, n_large_hail, 0)
+    n_small_hail_final = xr.where(flag_hail > 0, n_small_hail, 0)
+    n_large_hail_final = xr.where(flag_hail > 0, n_large_hail, 0)
     n_margin_fallers_final = xr.where(precipitation_type == 0, n_margin_fallers, 0)
     n_splashing_final = xr.where(flag_splashing == 1, n_splashing, 0)
+    n_wind_artefacts_final = xr.where(
+        (flag_wind_artefacts == 1) & (precipitation_type == 0),
+        n_wind_artefacts,
+        0,
+    )  # maybe when R > XXX ?
 
     # ------------------------------------------------------------------------.
     # Create HC and QC dataset
@@ -876,6 +904,7 @@ def classify_raw_spectrum(
     ds_class["n_large_hail"] = n_large_hail_final
     ds_class["n_margin_fallers"] = n_margin_fallers_final
     ds_class["n_splashing"] = n_splashing_final
+    ds_class["n_wind_artefacts"] = n_wind_artefacts_final
 
     # fraction_splash
     # fraction_margin_fallers
